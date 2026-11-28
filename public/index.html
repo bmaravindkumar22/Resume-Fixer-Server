@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Resume Fixer</title>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 900px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+            color: #222;
+        }
+
+        label {
+            display: block;
+            font-weight: 600;
+            margin-top: 1rem;
+        }
+
+        textarea {
+            width: 100%;
+            min-height: 160px;
+            font: inherit;
+            padding: 0.5rem;
+            box-sizing: border-box;
+        }
+
+        button {
+            margin-top: 1rem;
+            padding: 0.6rem 1.2rem;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            cursor: wait;
+            opacity: 0.6;
+        }
+
+        #status {
+            margin-top: 1rem;
+            min-height: 1.2em;
+        }
+
+        #status.error {
+            color: #b00020;
+        }
+
+        #report {
+            white-space: pre-wrap;
+            background: #f6f6f6;
+            padding: 1rem;
+            border-radius: 6px;
+        }
+
+        #meta {
+            color: #555;
+            font-size: 0.9rem;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Resume Fixer</h1>
+    <p>Paste a resume and the job description. You will get a review and a rewrite plan.</p>
+
+    <form id="review-form">
+        <label for="resume">Resume</label>
+        <textarea id="resume" name="resume" required placeholder="Paste the resume text here"></textarea>
+
+        <label for="jd">Job description</label>
+        <textarea id="jd" name="jd" required placeholder="Paste the job description here"></textarea>
+
+        <button type="submit" id="submit">Review</button>
+    </form>
+
+    <p id="status" role="status"></p>
+    <p id="meta"></p>
+    <div id="report" hidden></div>
+
+    <script src="app.js"></script>
+</body>
+
+</html>
