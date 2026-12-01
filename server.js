@@ -1,4 +1,5 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -10,6 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(__dirname, 'reports');
 const LABD_URL = 'https://agent.thedevlabs.io/v1/api/chat';
 const MAX_FIELD_CHARS = 50_000;
+const HISTORY_LIMIT = 50;
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -122,12 +124,11 @@ function badOutput() {
     return err;
 }
 
-// Rebuilds a Markdown report from the stored fields. The report itself is not stored,
-// because labd writes it from the resume and it can quote personal details.
+// Rebuilds a Markdown report from the stored fields. The resume text is never part of it.
 function buildReport(r) {
     const list = (items, empty) => (items.length ? items.map((i) => `- ${i}`).join('\n') : empty);
     const changes = r.immediateChanges.length
-        ? r.immediateChanges.sort((a, b) => a.priority - b.priority).map((c) => `${c.priority}. ${c.action}`).join('\n')
+        ? [...r.immediateChanges].sort((a, b) => a.priority - b.priority).map((c) => `${c.priority}. ${c.action}`).join('\n')
         : 'No immediate changes.';
     return [
         `# Resume review${r.roleTitle ? `: ${r.roleTitle}` : ''}`,
@@ -152,6 +153,7 @@ function buildReport(r) {
 }
 
 // POST /api/review  { "resume": "...", "jd": "..." }
+// Asks labd, saves the scores and skills to MongoDB, writes a report file, and returns both.
 app.post('/api/review', async (req, res) => {
     const { resume, jd } = req.body ?? {};
 
@@ -171,23 +173,33 @@ app.post('/api/review', async (req, res) => {
     try {
         const body = await askLabd(buildPrompt(resume.trim(), jd.trim()));
         const fields = parseReview(body.message.content);
+        const report = buildReport(fields);
+
+        // Write the report file first. On a host with a read-only disk (such as Vercel) this fails,
+        // and the review is still saved to MongoDB, so the failure is logged rather than returned.
+        const fileName = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.md`;
+        let file = null;
+        try {
+            await mkdir(REPORTS_DIR, { recursive: true });
+            await writeFile(path.join(REPORTS_DIR, fileName), report, 'utf8');
+            file = `reports/${fileName}`;
+        } catch (err) {
+            console.warn(`Could not write report file: ${err.message}`);
+        }
 
         // Store the scores and skills, plus a hash of the posting. The resume and the JD text are not kept.
         const saved = await Review.create({
             ...fields,
             jobDescriptionHash: createHash('sha256').update(jd.trim()).digest('hex'),
             labdResponseId: body.id,
+            reportFile: file ?? undefined,
         });
 
-        const report = buildReport(fields);
-        const id = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
-        const file = path.join('reports', `${id}.md`);
-        await mkdir(REPORTS_DIR, { recursive: true });
-        await writeFile(path.join(__dirname, file), report, 'utf8');
-
         res.json({
-            id: saved._id,
-            file: file.split(path.sep).join('/'),
+            id: String(saved._id),
+            ...fields,
+            createdAt: saved.createdAt,
+            file,
             report,
             credits: body.credits,
         });
@@ -198,6 +210,52 @@ app.post('/api/review', async (req, res) => {
             code: err.code ?? 'server_error',
             message: err.labdMessage ?? 'The review could not be completed. Try again later.',
         });
+    }
+});
+
+// GET /api/reviews  - the newest reviews, for the history list. No resume text, no report.
+app.get('/api/reviews', async (req, res) => {
+    try {
+        const rows = await Review.find({}, { roleTitle: 1, 'scores.overall': 1, createdAt: 1 })
+            .sort({ createdAt: -1 })
+            .limit(HISTORY_LIMIT)
+            .lean();
+        res.json({
+            reviews: rows.map((r) => ({
+                id: String(r._id),
+                roleTitle: r.roleTitle,
+                overall: r.scores?.overall,
+                createdAt: r.createdAt,
+            })),
+        });
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).json({ code: 'server_error', message: 'Could not load review history.' });
+    }
+});
+
+// GET /api/reviews/:id  - one stored review, with its report rebuilt from the saved fields.
+app.get('/api/reviews/:id', async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(404).json({ code: 'not_found', message: 'No review with that id.' });
+    }
+    try {
+        const r = await Review.findById(req.params.id).lean();
+        if (!r) {
+            return res.status(404).json({ code: 'not_found', message: 'No review with that id.' });
+        }
+        const fields = {
+            roleTitle: r.roleTitle,
+            scores: r.scores,
+            matchedSkills: r.matchedSkills,
+            missingSkills: r.missingSkills,
+            strengths: r.strengths,
+            immediateChanges: r.immediateChanges,
+        };
+        res.json({ id: String(r._id), ...fields, createdAt: r.createdAt, report: buildReport(fields) });
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).json({ code: 'server_error', message: 'Could not load that review.' });
     }
 });
 

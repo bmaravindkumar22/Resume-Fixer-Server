@@ -18,7 +18,7 @@ const { Schema, model } = mongoose;
 //     details, addresses and employers. The labd prompt asks for none of it back.
 //   - the full job description text. The hash is enough to match a posting.
 //   - the Markdown report. labd writes it from the resume, so it can quote personal
-//     details. The server rebuilds a report from the fields above instead.
+//     details. The server rebuilds the report from the fields above; only its file path is kept.
 //   - the API key, or labd's credit numbers. Those belong to the server's config and
 //     the learner's account, not to a review.
 
@@ -50,6 +50,7 @@ const reviewSchema = new Schema(
 
         jobDescriptionHash: { type: String, required: true, index: true, match: /^[a-f0-9]{64}$/ },
         labdResponseId: { type: String, maxlength: 100 },
+        reportFile: { type: String, maxlength: 200 },
     },
     { timestamps: true },
 );
