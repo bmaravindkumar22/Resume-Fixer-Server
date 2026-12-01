@@ -1,8 +1,10 @@
 import express from 'express';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { connectDB } from './db.js';
+import { Review } from './models/Review.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(__dirname, 'reports');
@@ -13,16 +15,22 @@ const app = express();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Builds the one prompt labd sees: the resume and JD, and what the report should contain.
+// Builds the one prompt labd sees. It asks for JSON so the scores and skills can be stored
+// as separate fields, and it asks labd to leave personal details out of every field.
 function buildPrompt(resume, jd) {
     return [
         'You are reviewing a resume against a job description.',
-        'Write a Markdown report with these sections:',
-        '1. Match score (0-100) and a one-line reason.',
-        '2. Strengths that match the job description.',
-        '3. Gaps: requirements the resume does not show.',
-        '4. Concrete rewrites of the weakest resume bullets.',
-        '5. Keywords from the job description to add, only where the candidate truthfully has the skill.',
+        'Reply with only one JSON object, no prose, in this shape:',
+        '{',
+        '  "roleTitle": "job title from the posting",',
+        '  "scores": { "overall": 0-100, "keywords": 0-100, "sections": 0-100, "impact": 0-100 },',
+        '  "matchedSkills": ["skills the resume shows that the posting asks for"],',
+        '  "missingSkills": ["skills the posting asks for that the resume does not show"],',
+        '  "strengths": ["short points that match the posting"],',
+        '  "immediateChanges": [{ "priority": 1, "action": "one concrete change to make" }]',
+        '}',
+        'Do not copy names, contact details, addresses or employers from the resume into any field.',
+        'Only list a skill as matched if the resume truthfully shows it.',
         '',
         '<job_description>',
         jd,
@@ -72,6 +80,77 @@ async function askLabd(content) {
     return body;
 }
 
+// labd sometimes wraps JSON in a code fence. Strip that, parse, and check the fields we store.
+function parseReview(text) {
+    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    let data;
+    try {
+        data = JSON.parse(cleaned);
+    } catch {
+        throw badOutput();
+    }
+
+    const score = (v) => (Number.isInteger(v) && v >= 0 && v <= 100 ? v : undefined);
+    const overall = score(data?.scores?.overall);
+    if (overall === undefined) throw badOutput();
+
+    const strings = (list, max) =>
+        Array.isArray(list) ? list.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.slice(0, max)) : [];
+
+    return {
+        roleTitle: typeof data.roleTitle === 'string' ? data.roleTitle.slice(0, 200) : '',
+        scores: {
+            overall,
+            keywords: score(data.scores.keywords),
+            sections: score(data.scores.sections),
+            impact: score(data.scores.impact),
+        },
+        matchedSkills: strings(data.matchedSkills, 100),
+        missingSkills: strings(data.missingSkills, 100),
+        strengths: strings(data.strengths, 300),
+        immediateChanges: (Array.isArray(data.immediateChanges) ? data.immediateChanges : [])
+            .filter((c) => c && Number.isInteger(c.priority) && c.priority >= 1 && typeof c.action === 'string')
+            .map((c) => ({ priority: c.priority, action: c.action.slice(0, 300) })),
+    };
+}
+
+function badOutput() {
+    const err = new Error('labd returned an answer the server could not read.');
+    err.status = 502;
+    err.code = 'bad_model_output';
+    err.labdMessage = 'The review came back in an unexpected format. Try again.';
+    return err;
+}
+
+// Rebuilds a Markdown report from the stored fields. The report itself is not stored,
+// because labd writes it from the resume and it can quote personal details.
+function buildReport(r) {
+    const list = (items, empty) => (items.length ? items.map((i) => `- ${i}`).join('\n') : empty);
+    const changes = r.immediateChanges.length
+        ? r.immediateChanges.sort((a, b) => a.priority - b.priority).map((c) => `${c.priority}. ${c.action}`).join('\n')
+        : 'No immediate changes.';
+    return [
+        `# Resume review${r.roleTitle ? `: ${r.roleTitle}` : ''}`,
+        '',
+        `**Overall score:** ${r.scores.overall}/100`,
+        r.scores.keywords !== undefined ? `- Keywords: ${r.scores.keywords}` : null,
+        r.scores.sections !== undefined ? `- Sections: ${r.scores.sections}` : null,
+        r.scores.impact !== undefined ? `- Impact: ${r.scores.impact}` : null,
+        '',
+        '## Matched skills',
+        list(r.matchedSkills, 'None found.'),
+        '',
+        '## Missing skills',
+        list(r.missingSkills, 'Nothing important is missing.'),
+        '',
+        '## Strengths',
+        list(r.strengths, 'No clear strengths found.'),
+        '',
+        '## Immediate changes',
+        changes,
+    ].filter((line) => line !== null).join('\n');
+}
+
 // POST /api/review  { "resume": "...", "jd": "..." }
 app.post('/api/review', async (req, res) => {
     const { resume, jd } = req.body ?? {};
@@ -91,15 +170,23 @@ app.post('/api/review', async (req, res) => {
 
     try {
         const body = await askLabd(buildPrompt(resume.trim(), jd.trim()));
-        const report = body.message.content;
+        const fields = parseReview(body.message.content);
 
+        // Store the scores and skills, plus a hash of the posting. The resume and the JD text are not kept.
+        const saved = await Review.create({
+            ...fields,
+            jobDescriptionHash: createHash('sha256').update(jd.trim()).digest('hex'),
+            labdResponseId: body.id,
+        });
+
+        const report = buildReport(fields);
         const id = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
         const file = path.join('reports', `${id}.md`);
         await mkdir(REPORTS_DIR, { recursive: true });
         await writeFile(path.join(__dirname, file), report, 'utf8');
 
         res.json({
-            id,
+            id: saved._id,
             file: file.split(path.sep).join('/'),
             report,
             credits: body.credits,
@@ -115,6 +202,15 @@ app.post('/api/review', async (req, res) => {
 });
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// Connect to MongoDB first. If the database is unreachable, stop instead of serving requests that cannot be saved.
+try {
+    await connectDB();
+} catch (err) {
+    console.error(err.message);
+    process.exit(1);
+}
+
 app.listen(PORT, () => {
     console.log(`Resume-Fixer server on http://localhost:${PORT}`);
 });
